@@ -12,6 +12,8 @@ import "os"
 // so the client can use them without passing them to agent child processes.
 // NewManager also reads ARTEX_JEPA_TOKEN, the bearer token of the world model
 // service (jepa.FromEnv).
+// CLAUDE_CODE_OAUTH_TOKEN is scrubbed too: claude-oauth profiles carry their own
+// token, and no child process of the server may inherit a Claude login.
 //
 // Without that override the AWS SDK's default chain reads the AWS_* names below
 // while the store is built (LoadDefaultConfig) and keeps what it needs: the static
@@ -22,7 +24,7 @@ import "os"
 var secretEnv = []string{
 	"ARTEX_PG_DSN", "ARTEX_PG_PASSWORD", "ARTEX_SECRET_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
 	"ARTEX_LLM_API_KEY", "ARTEX_LLM_CUSTOM_HEADERS",
-	"ARTEX_LLM_PROXY", "ARTEX_LLM_BASE_URL",
+	"ARTEX_LLM_PROXY", "ARTEX_LLM_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
 	"ARTEX_ARCHIVE_S3_ACCESS_KEY_ID", "ARTEX_ARCHIVE_S3_SECRET_ACCESS_KEY", "ARTEX_ARCHIVE_S3_SESSION_TOKEN",
 	"ARTEX_JEPA_TOKEN",
 	"AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SECRET_KEY", "AWS_SESSION_TOKEN",
