@@ -52,7 +52,8 @@ func llmTestResolver(_ context.Context, host string) ([]netip.Addr, error) {
 
 // Loopback, private and metadata endpoints and proxies are refused before any
 // dial, whether named by IP literal or by a name resolving there.
-func TestLLMTestRefusesNonPublicTargetsBeforeDial(t *testing.T) {
+// The base URL is operator-supplied and trusted; only the proxy is guarded.
+func TestLLMTestRefusesNonPublicProxiesBeforeDial(t *testing.T) {
 	t.Setenv(LLMPrivateEndpointsEnv, "")
 	failDefaultTransportDials(t)
 	s := &Server{modelLookupIP: llmTestResolver}
@@ -61,13 +62,6 @@ func TestLLMTestRefusesNonPublicTargetsBeforeDial(t *testing.T) {
 	for _, tc := range []struct {
 		name, baseURL, proxy, noLeak string
 	}{
-		{"loopback", "http://127.0.0.1:8080/v1", "", "127.0.0.1"},
-		{"loopback_v6", "http://[::1]:8080/v1", "", "::1"},
-		{"localhost_name", "http://localhost:11434/v1", "", "127.0.0.1"},
-		{"metadata_ip", "http://169.254.169.254/latest/meta-data", "", "169.254.169.254"},
-		{"metadata_name", "http://metadata.attacker.example/v1", "", "169.254.169.254"},
-		{"alibaba_metadata", "http://100.100.100.200/latest", "", "100.100.100.200"},
-		{"private_name", "http://intranet.attacker.example:8080/v1", "", "10.20.30.40"},
 		{"loopback_proxy", "http://api.public.example/v1", "http://127.0.0.1:3128", "127.0.0.1"},
 		{"metadata_proxy", "http://api.public.example/v1", "http://169.254.169.254:80", "169.254.169.254"},
 		{"private_proxy_name", "http://api.public.example/v1", "http://intranet.attacker.example:3128", "10.20.30.40"},

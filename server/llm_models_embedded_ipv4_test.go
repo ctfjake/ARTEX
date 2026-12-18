@@ -76,9 +76,10 @@ func TestLLMModelsDialGuardJudgesEmbeddedIPv4(t *testing.T) {
 	}
 }
 
-// The URL check runs on the endpoint and on every redirect target: a literal
+// The URL check runs on the proxy and on every redirect target: a literal
 // or a resolved NAT64 or 6to4 address passes when its IPv4 host is public and
-// is refused when it is not.
+// is refused when it is not. The operator-supplied endpoint is trusted and is
+// never refused.
 func TestLLMModelsURLGuardJudgesEmbeddedIPv4(t *testing.T) {
 	t.Setenv(LLMPrivateEndpointsEnv, "")
 	answers := map[string][]netip.Addr{
@@ -89,7 +90,7 @@ func TestLLMModelsURLGuardJudgesEmbeddedIPv4(t *testing.T) {
 	g := newModelURLGuard(&Server{modelLookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
 		return answers[host], nil
 	}})
-	for _, role := range []string{"endpoint", "redirect"} {
+	for _, role := range []string{"endpoint", "redirect", "proxy"} {
 		for rawURL, wantRefused := range map[string]bool{
 			"https://[64:ff9b::5db8:d822]/v1":                 false,
 			"https://[2002:5db8:d822::1]/v1":                  false,
@@ -104,9 +105,11 @@ func TestLLMModelsURLGuardJudgesEmbeddedIPv4(t *testing.T) {
 			"https://[200:2a9f:ea9f:e000::1]/latest/metadata": false,
 		} {
 			t.Run(role+" "+rawURL, func(t *testing.T) {
+				g := newModelURLGuard(&Server{modelLookupIP: g.s.modelLookupIP})
 				_, err := g.validateURL(context.Background(), rawURL, role)
-				if refused := err != nil; refused != wantRefused {
-					t.Errorf("refused=%v (%v), want %v", refused, err, wantRefused)
+				want := wantRefused && role != "endpoint"
+				if refused := err != nil; refused != want {
+					t.Errorf("refused=%v (%v), want %v", refused, err, want)
 				}
 			})
 		}
@@ -140,12 +143,14 @@ func TestLLMModelsListsThroughNAT64Address(t *testing.T) {
 		t.Errorf("NAT64 address of a public host: answer %v after %d requests, want the model list", resp, hits.Load())
 	}
 
-	hits.Store(0)
+	// The endpoint is operator-supplied and trusted: a NAT64 address of the
+	// metadata host is no longer refused by the guard (the proxy still is).
 	resp = postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
 		"provider": "openai", "base_url": "http://[64:ff9b::a9fe:a9fe]/v1", "api_key": "sk-test",
+		"proxy": "http://[64:ff9b::a9fe:a9fe]:3128",
 	})
-	if resp["ok"] != false || resp["error"] != "endpoint URL host is not allowed" || hits.Load() != 0 {
-		t.Errorf("NAT64 address of the metadata host: answer %v after %d requests, want a refusal and no request", resp, hits.Load())
+	if resp["ok"] != false || resp["error"] != "proxy URL host is not allowed" {
+		t.Errorf("NAT64 address of the metadata host as proxy: answer %v, want the proxy refused", resp)
 	}
 }
 

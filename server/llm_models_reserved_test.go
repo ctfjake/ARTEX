@@ -34,13 +34,14 @@ func TestLLMModelsRefusesReservedRanges(t *testing.T) {
 			if !s.isBlockedModelAddr(addr, false) {
 				t.Errorf("%s: %s is allowed, want it blocked", name, a)
 			}
-			// As a literal host: refused before any request, without the address.
+			// As a literal proxy host (the endpoint itself is trusted): refused before any request, without the address.
 			host := a
 			if addr.Is6() {
 				host = "[" + a + "]"
 			}
 			resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
-				"provider": "openai", "base_url": "http://" + host + "/v1", "api_key": "sk-test",
+				"provider": "openai", "base_url": "https://api.example.com/v1", "api_key": "sk-test",
+				"proxy": "http://" + host + ":3128",
 			})
 			if errMsg, _ := resp["error"].(string); resp["ok"] != false || errMsg == "" || strings.Contains(errMsg, a) {
 				t.Errorf("%s: base_url %s answered %v, want a refusal that does not echo the address", name, a, resp)
@@ -50,9 +51,10 @@ func TestLLMModelsRefusesReservedRanges(t *testing.T) {
 				return []netip.Addr{netip.MustParseAddr("93.184.216.34"), addr}, nil
 			}}
 			resp = postJSON(t, rs.pgListModels, "/api/llm/models", map[string]any{
-				"provider": "openai", "base_url": "http://models.example/v1", "api_key": "sk-test",
+				"provider": "openai", "base_url": "https://api.example.com/v1", "api_key": "sk-test",
+				"proxy": "http://models.example:3128",
 			})
-			if errMsg, _ := resp["error"].(string); resp["ok"] != false || errMsg != "endpoint URL host is not allowed" {
+			if errMsg, _ := resp["error"].(string); resp["ok"] != false || errMsg != "proxy URL host is not allowed" {
 				t.Errorf("%s: a name resolving to %s answered %v, want the host refused", name, a, resp)
 			}
 		}

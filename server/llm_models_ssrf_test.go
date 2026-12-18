@@ -77,66 +77,65 @@ func newTestTLSServer(t *testing.T, dnsNames []string, h http.Handler) (*httptes
 	return srv, pool
 }
 
-func TestLLMModelsRefusesLoopbackBeforeRequest(t *testing.T) {
+// The operator-supplied base URL is trusted: a loopback endpoint is reached.
+func TestLLMModelsAllowsLoopbackEndpoint(t *testing.T) {
 	t.Setenv(LLMPrivateEndpointsEnv, "")
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte("internal secret body"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"local-model"}]}`))
 	}))
 	t.Cleanup(srv.Close)
 
-	// Strict production default: no test seams set.
 	s := &Server{}
-	for _, tc := range []struct {
-		name     string
-		provider string
-		apiKey   string
-	}{
+	for _, tc := range []struct{ name, provider, apiKey string }{
 		{"openai", "openai", "sk-test"},
 		{"anthropic", "anthropic", "sk-test"},
 		{"ollama_keyless", "ollama", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			before := hits.Load()
 			resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
-				"provider": tc.provider,
-				"base_url": srv.URL,
-				"api_key":  tc.apiKey,
+				"provider": tc.provider, "base_url": srv.URL, "api_key": tc.apiKey,
 			})
-			if hits.Load() != 0 {
-				t.Fatalf("loopback server was contacted (%d hits)", hits.Load())
-			}
-			if resp["ok"] != false {
-				t.Fatalf("expected ok=false, got %v", resp)
-			}
-			errMsg, _ := resp["error"].(string)
-			if errMsg == "" {
-				t.Fatalf("expected non-empty refusal error, got %v", resp)
-			}
-			if strings.Contains(errMsg, "127.0.0.1") || strings.Contains(errMsg, "internal secret") {
-				t.Fatalf("error leaked address or body: %q", errMsg)
+			if resp["ok"] != true || hits.Load() != before+1 {
+				t.Fatalf("expected the loopback endpoint to be listed, got %v (hits %d)", resp, hits.Load())
 			}
 		})
+	}
+}
+
+// A base URL without a scheme (host:port) means http://host:port.
+func TestLLMModelsBaseURLWithoutScheme(t *testing.T) {
+	t.Setenv(LLMPrivateEndpointsEnv, "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"bare-host"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	s := &Server{}
+	resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
+		"provider": "ollama", "base_url": srv.Listener.Addr().String(),
+	})
+	if resp["ok"] != true {
+		t.Fatalf("scheme-less host:port base_url not accepted: %v", resp)
 	}
 }
 
 func TestLLMModelsDefaultOllamaAllowedWithoutSeam(t *testing.T) {
 	t.Setenv(LLMPrivateEndpointsEnv, "")
 
-	// 1. Caller-supplied DefaultOllamaBaseURL ("http://127.0.0.1:11434/v1") must
-	// still be refused with no test seams and no allow-list entry.
+	// 1. Caller-supplied DefaultOllamaBaseURL ("http://127.0.0.1:11434/v1") is
+	// trusted like any operator-supplied base URL.
 	bare := &Server{}
 	supplied := postJSON(t, bare.pgListModels, "/api/llm/models", map[string]any{
 		"provider": "ollama",
 		"base_url": agent.DefaultOllamaBaseURL,
 		"api_key":  "",
 	})
-	if supplied["ok"] != false {
-		t.Fatalf("caller-supplied %s must be refused, got %v", agent.DefaultOllamaBaseURL, supplied)
-	}
-	if errMsg, _ := supplied["error"].(string); !strings.Contains(errMsg, "not allowed") || strings.Contains(errMsg, "127.0.0.1") {
-		t.Fatalf("unexpected refusal for caller-supplied ollama URL: %q", errMsg)
+	if errMsg, _ := supplied["error"].(string); strings.Contains(errMsg, "not allowed") {
+		t.Fatalf("caller-supplied %s must not be refused by the guard, got %v", agent.DefaultOllamaBaseURL, supplied)
 	}
 
 	// 2. Empty base_url with provider="ollama" uses the code-owned default and
@@ -190,137 +189,7 @@ func TestLLMModelsDefaultOllamaAllowedWithoutSeam(t *testing.T) {
 	}
 }
 
-func TestLLMModelsPrivateEndpointsAllowList(t *testing.T) {
-	var allowedHits atomic.Int32
-	allowedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		allowedHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"local-llama"}]}`))
-	}))
-	t.Cleanup(allowedSrv.Close)
-
-	var otherPortHits atomic.Int32
-	otherPortSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		otherPortHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"wrong-port"}]}`))
-	}))
-	t.Cleanup(otherPortSrv.Close)
-
-	// 1. No allow-list entry -> refused with bare Server (zero test seams).
-	t.Setenv(LLMPrivateEndpointsEnv, "")
-	bare := &Server{}
-	noEntry := postJSON(t, bare.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "ollama",
-		"base_url": allowedSrv.URL,
-		"api_key":  "",
-	})
-	if allowedHits.Load() != 0 || noEntry["ok"] != false {
-		t.Fatalf("expected refusal with empty %s, hits=%d resp=%v", LLMPrivateEndpointsEnv, allowedHits.Load(), noEntry)
-	}
-
-	// 2. Allow-listed exact host:port works end-to-end with bare Server (real production dialer + guard).
-	t.Setenv(LLMPrivateEndpointsEnv, allowedSrv.Listener.Addr().String()+",host.docker.internal:11434")
-	okResp := postJSON(t, bare.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "ollama",
-		"base_url": allowedSrv.URL,
-		"api_key":  "",
-	})
-	if allowedHits.Load() != 1 || okResp["ok"] != true {
-		t.Fatalf("allow-listed endpoint should work, hits=%d resp=%v", allowedHits.Load(), okResp)
-	}
-	rawModels, _ := okResp["models"].([]any)
-	if len(rawModels) != 1 || rawModels[0] != "local-llama" {
-		t.Fatalf("unexpected models from allow-listed endpoint: %v", rawModels)
-	}
-
-	// 3. Same host on a different port stays refused.
-	diffPort := postJSON(t, bare.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "ollama",
-		"base_url": otherPortSrv.URL,
-		"api_key":  "",
-	})
-	if otherPortHits.Load() != 0 || diffPort["ok"] != false {
-		t.Fatalf("same host on another port must be refused, hits=%d resp=%v", otherPortHits.Load(), diffPort)
-	}
-
-	// 4. Allow-listed hostname resolving to RFC1918 works on its exact port,
-	// stays refused on another port, and still validates scheme & redirects.
-	var dockerHits atomic.Int32
-	dockerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		dockerHits.Add(1)
-		if r.URL.Path == "/redirect/v1/models" {
-			http.Redirect(w, r, otherPortSrv.URL+"/secret", http.StatusFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"docker-qwen"}]}`))
-	}))
-	t.Cleanup(dockerSrv.Close)
-
-	s := &Server{
-		modelLookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-			if host == "host.docker.internal" {
-				return []netip.Addr{netip.MustParseAddr("192.168.65.254")}, nil
-			}
-			return nil, &net.DNSError{Err: "no such host", Name: host}
-		},
-	}
-	s.modelDialContext = dialTestServerForHosts(
-		map[string]string{"host.docker.internal:11434": dockerSrv.Listener.Addr().String()},
-		(&net.Dialer{Control: newModelURLGuard(s).blockDial}).DialContext,
-	)
-
-	dockerOK := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "ollama",
-		"base_url": "http://host.docker.internal:11434",
-		"api_key":  "",
-	})
-	if dockerHits.Load() != 1 || dockerOK["ok"] != true {
-		t.Fatalf("allow-listed docker host should work, hits=%d resp=%v", dockerHits.Load(), dockerOK)
-	}
-
-	dockerWrongPort := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "ollama",
-		"base_url": "http://host.docker.internal:8080",
-		"api_key":  "",
-	})
-	if dockerWrongPort["ok"] != false {
-		t.Fatalf("docker host on wrong port must be refused: %v", dockerWrongPort)
-	}
-
-	dockerBadScheme := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "ollama",
-		"base_url": "ftp://host.docker.internal:11434",
-		"api_key":  "",
-	})
-	if dockerBadScheme["ok"] != false {
-		t.Fatalf("disallowed scheme on allow-listed host must be refused: %v", dockerBadScheme)
-	}
-
-	dockerBadRedirect := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "ollama",
-		"base_url": "http://host.docker.internal:11434/redirect",
-		"api_key":  "",
-	})
-	if otherPortHits.Load() != 0 || dockerBadRedirect["ok"] != false {
-		t.Fatalf("redirect from allow-listed host to non-listed loopback port must be refused, hits=%d resp=%v", otherPortHits.Load(), dockerBadRedirect)
-	}
-
-	// 5. Cloud metadata remains refused even if mistakenly added to the env var.
-	t.Setenv(LLMPrivateEndpointsEnv, "169.254.169.254:80,[fd00:ec2::254]:80")
-	for _, metaURL := range []string{"http://169.254.169.254/latest/meta-data/", "http://[fd00:ec2::254]/latest/meta-data/"} {
-		metaResp := postJSON(t, bare.pgListModels, "/api/llm/models", map[string]any{
-			"provider": "openai",
-			"base_url": metaURL,
-			"api_key":  "sk-test",
-		})
-		if metaResp["ok"] != false {
-			t.Fatalf("metadata URL %s must stay refused even if listed: %v", metaURL, metaResp)
-		}
-	}
-}
-
+// The proxy URL keeps the full address guard (the base URL is trusted).
 func TestLLMModelsRefusesMetadataAndRestrictedAddresses(t *testing.T) {
 	t.Setenv(LLMPrivateEndpointsEnv, "")
 	s := &Server{}
@@ -350,7 +219,8 @@ func TestLLMModelsRefusesMetadataAndRestrictedAddresses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
 				"provider": "openai",
-				"base_url": tc.baseURL,
+				"base_url": "https://api.example.com/v1",
+				"proxy":    tc.baseURL,
 				"api_key":  "sk-test",
 			})
 			if resp["ok"] != false {
@@ -385,7 +255,8 @@ func TestLLMModelsRefusesMetadataAndRestrictedAddresses(t *testing.T) {
 			}
 			resp := postJSON(t, rs.pgListModels, "/api/llm/models", map[string]any{
 				"provider": "openai",
-				"base_url": "http://internal.example/v1",
+				"base_url": "https://api.example.com/v1",
+				"proxy":    "http://internal.example:3128",
 				"api_key":  "sk-test",
 			})
 			if resp["ok"] != false {
@@ -416,7 +287,7 @@ func TestLLMModelsRefusesDisallowedSchemes(t *testing.T) {
 		if resp["ok"] != false {
 			t.Fatalf("scheme %q was not refused: %v", raw, resp)
 		}
-		if errMsg, _ := resp["error"].(string); !strings.Contains(errMsg, "http or https") {
+		if errMsg, _ := resp["error"].(string); errMsg == "" || (raw != "javascript:alert(1)" && !strings.Contains(errMsg, "http or https")) {
 			t.Fatalf("scheme %q: expected http/https refusal, got %q", raw, errMsg)
 		}
 	}
@@ -472,35 +343,6 @@ func TestLLMModelsRefusesRestrictedProxyAndTargetThroughProxy(t *testing.T) {
 				t.Fatalf("unexpected error %q (must not leak %q)", errMsg, tc.noLeak)
 			}
 		})
-	}
-
-	// 2. Valid public proxy + refused target: target must be rejected before the proxy is contacted.
-	s2 := &Server{
-		modelLookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-			if host == "proxy.public.example" {
-				return []netip.Addr{netip.MustParseAddr("93.184.216.35")}, nil
-			}
-			return nil, &net.DNSError{Err: "no such host", Name: host}
-		},
-	}
-	s2.modelDialContext = dialTestServerForHosts(
-		map[string]string{"proxy.public.example": proxySrv.Listener.Addr().String()},
-		(&net.Dialer{Control: newModelURLGuard(s2).blockDial}).DialContext,
-	)
-	resp := postJSON(t, s2.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "openai",
-		"base_url": "http://169.254.169.254/latest/meta-data/",
-		"proxy":    "http://proxy.public.example:8080",
-		"api_key":  "sk-test",
-	})
-	if proxyHits.Load() != 0 {
-		t.Fatalf("proxy was contacted for refused target (%d hits)", proxyHits.Load())
-	}
-	if resp["ok"] != false {
-		t.Fatalf("expected ok=false, got %v", resp)
-	}
-	if errMsg, _ := resp["error"].(string); strings.Contains(errMsg, "169.254.169.254") {
-		t.Fatalf("error leaked metadata address: %q", errMsg)
 	}
 
 	// 3. Valid public proxy + public target that returns 302 to 127.0.0.1:
@@ -856,14 +698,13 @@ func TestLLMModelsChecksEveryCandidateURL(t *testing.T) {
 		"base_url": "http://rebind.example/anthropic",
 		"api_key":  "sk-test",
 	})
-	if resp["ok"] != false {
-		t.Fatalf("expected ok=false when second candidate resolves to private IP, got %v", resp)
+	// The base URL is trusted, so the second candidate is tried even though
+	// the name now resolves to a private address.
+	if resp["ok"] != true {
+		t.Fatalf("expected the fallback candidate to be listed, got %v", resp)
 	}
-	if len(seenPaths) != 1 || seenPaths[0] != "/anthropic/v1/models" {
-		t.Fatalf("expected only first candidate to be sent, got %v", seenPaths)
-	}
-	if errMsg, _ := resp["error"].(string); errMsg == "" || strings.Contains(errMsg, "10.77.88.99") {
-		t.Fatalf("unexpected error %q (must not leak resolved IP)", errMsg)
+	if len(seenPaths) != 2 || seenPaths[0] != "/anthropic/v1/models" {
+		t.Fatalf("expected both candidates to be sent, got %v", seenPaths)
 	}
 }
 

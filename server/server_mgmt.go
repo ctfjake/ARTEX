@@ -2285,6 +2285,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.UserAgent = ua
+	p.BaseURL = agent.NormalizeBaseURLScheme(p.BaseURL)
 	// The endpoint and proxy pass the connection test's guard; the run-time
 	// client enforces it again on every request (guardModelConfig).
 	if err := s.checkModelRoute(r.Context(), agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy)); err != nil {
@@ -2631,6 +2632,7 @@ type modelURLGuard struct {
 	privateEndpoints map[string]bool
 	mu               sync.Mutex
 	allowedDialAddrs map[string]bool
+	trustedHostPorts map[string]bool
 }
 
 func newModelURLGuard(s *Server) *modelURLGuard {
@@ -2688,6 +2690,9 @@ func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*
 // The search probe has no dial hook. Pin its proxy to a validated address
 // so a second lookup cannot change the destination. TLS verification stays on.
 func (g *modelURLGuard) validateModelURL(ctx context.Context, rawURL, role string, pin bool) (*url.URL, error) {
+	if role == "endpoint" {
+		return g.trustEndpoint(ctx, rawURL, pin)
+	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
@@ -2709,6 +2714,9 @@ func (g *modelURLGuard) validateModelURL(ctx context.Context, rawURL, role strin
 	}
 	hostPort := net.JoinHostPort(normHost, strconv.Itoa(port))
 	allowPrivate := g.privateEndpoints[hostPort]
+	if role == "redirect" && g.isTrustedHostPort(hostPort) {
+		return u, nil
+	}
 
 	if kind == intercept.TargetIP {
 		addr, err := netip.ParseAddr(normHost)
@@ -2744,6 +2752,54 @@ func (g *modelURLGuard) validateModelURL(ctx context.Context, rawURL, role strin
 		u.Host = net.JoinHostPort(addrs[0].String(), strconv.Itoa(port))
 	}
 	return u, nil
+}
+
+// trustEndpoint accepts the operator-configured base URL without address
+// checks (private, loopback, tailnet and link-local hosts all pass). A scheme
+// is optional: "100.114.3.38:11434" means http://100.114.3.38:11434. The
+// host:port and its resolved addresses are trusted for the dial guard and for
+// same-origin redirects. The proxy URL keeps the full guard.
+func (g *modelURLGuard) trustEndpoint(ctx context.Context, rawURL string, pin bool) (*url.URL, error) {
+	u, err := url.Parse(agent.NormalizeBaseURLScheme(rawURL))
+	if err != nil {
+		return nil, &modelURLRefusalError{msg: "invalid endpoint URL"}
+	}
+	if sc := strings.ToLower(u.Scheme); sc != "http" && sc != "https" {
+		return nil, &modelURLRefusalError{msg: "endpoint URL must use http or https"}
+	}
+	if u.Hostname() == "" {
+		return nil, &modelURLRefusalError{msg: "invalid endpoint URL"}
+	}
+	port, ok := urlEffectivePort(u)
+	if !ok {
+		return nil, &modelURLRefusalError{msg: "invalid endpoint URL"}
+	}
+	host := strings.ToLower(u.Hostname())
+	g.mu.Lock()
+	if g.trustedHostPorts == nil {
+		g.trustedHostPorts = map[string]bool{}
+	}
+	g.trustedHostPorts[net.JoinHostPort(host, strconv.Itoa(port))] = true
+	g.mu.Unlock()
+	if addr, err := netip.ParseAddr(host); err == nil {
+		g.allowDialAddr(addr, port)
+		return u, nil
+	}
+	if addrs, err := g.s.lookupModelIPs(ctx, host); err == nil {
+		for _, a := range addrs {
+			g.allowDialAddr(a, port)
+		}
+		if pin && len(addrs) > 0 {
+			u.Host = net.JoinHostPort(addrs[0].String(), strconv.Itoa(port))
+		}
+	}
+	return u, nil
+}
+
+func (g *modelURLGuard) isTrustedHostPort(hostPort string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.trustedHostPorts[hostPort]
 }
 
 // allowDefaultOllama lets the guard dial the exact host:port of the built-in
@@ -2981,7 +3037,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawBaseURL := strings.TrimSpace(req.BaseURL)
+	rawBaseURL := agent.NormalizeBaseURLScheme(req.BaseURL)
 	baseURL := strings.TrimRight(rawBaseURL, "/")
 	defaultOllama := provider == "ollama" && rawBaseURL == ""
 
